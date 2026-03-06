@@ -19,13 +19,15 @@ for real-world policy debugging and demos.
 # Imports
 # =============================================================================
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import logging
+from pathlib import Path
 from pprint import pformat
 import time
 from typing import Any, Dict, List
 
 import draccus
+from gr00t.eval.gaponet import DEFAULT_GAPONET_WEIGHTS, GapONetCorrector
 from gr00t.policy.server_client import PolicyClient
 
 # Importing various robot configs ensures CLI autocompletion works
@@ -40,6 +42,7 @@ from lerobot.robots import (  # noqa: F401
 )
 from lerobot.utils.utils import init_logging, log_say
 import numpy as np
+import torch
 
 
 def recursive_add_extra_dim(obs: Dict) -> Dict:
@@ -171,6 +174,8 @@ class EvalConfig:
     lang_instruction: str = "Grab markers and place into pen holder."
     play_sounds: bool = False
     timeout: int = 60
+    gaponet_model: str | None = field(default_factory=lambda: str(DEFAULT_GAPONET_WEIGHTS))
+    """Path to GapONet JIT model (e.g. model_51000.pt). Default: gr00t/eval/gaponet/weights/model_51000.pt. Set to empty to disable."""
 
 
 # =============================================================================
@@ -200,6 +205,24 @@ def eval(cfg: EvalConfig):
     policy_client = PolicyClient(host=cfg.policy_host, port=cfg.policy_port)
     policy = So100Adapter(policy_client)
 
+    # -------------------------------------------------------------------------
+    # 2b. GapONet corrector (optional)
+    # -------------------------------------------------------------------------
+    gaponet_model_path = cfg.gaponet_model if cfg.gaponet_model else str(DEFAULT_GAPONET_WEIGHTS)
+    gaponet_corrector = None
+    if gaponet_model_path and Path(gaponet_model_path).exists():
+        gaponet_corrector = GapONetCorrector(
+            gaponet_model_path,
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
+        logging.info(f"GapONet corrector loaded from {gaponet_model_path}")
+    elif gaponet_model_path:
+        logging.warning(f"GapONet model not found at {gaponet_model_path}, running without correction.")
+
+    CONTROL_HZ = 10
+    dt = 1.0 / CONTROL_HZ
+    state_keys = policy.robot_state_keys  # 6 joint names
+
     log_say(
         f'Policy ready with instruction: "{cfg.lang_instruction}"',
         cfg.play_sounds,
@@ -227,8 +250,35 @@ def eval(cfg: EvalConfig):
 
         actions = policy.get_action(obs)
 
+        # State and last_cmd for GapONet: use current joint pos as first last_cmd
+        if gaponet_corrector is not None:
+            gaponet_corrector.reset()
+            jp0 = np.array([obs[k] for k in state_keys], dtype=np.float32)
+            last_cmd = jp0.copy()
+            prev_jp = jp0.copy()
+        else:
+            last_cmd = None
+            prev_jp = None
+
         for i, action_dict in enumerate(actions[: cfg.action_horizon]):
             tic = time.time()
+
+            if gaponet_corrector is not None:
+                obs_current = robot.get_observation()
+                jp = np.array([obs_current[k] for k in state_keys], dtype=np.float64)
+                jv = (jp - prev_jp) / dt if prev_jp is not None else np.zeros(6, dtype=np.float64)
+                target_deg = np.array([action_dict[k] for k in state_keys], dtype=np.float64)
+                corrected_rad = gaponet_corrector.step(
+                    joint_pos=np.deg2rad(jp),
+                    joint_vel=np.deg2rad(jv),
+                    target_action=np.deg2rad(target_deg),
+                    last_cmd=np.deg2rad(last_cmd),
+                )
+                corrected_deg = np.rad2deg(corrected_rad)
+                action_dict = {k: float(corrected_deg[j]) for j, k in enumerate(state_keys)}
+                last_cmd = corrected_deg
+                prev_jp = jp
+
             print(f"action[{i}]: {action_dict}")
             # action_dict = {
             #     "shoulder_pan.pos":    5.038022994995117,
